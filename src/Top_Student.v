@@ -1,4 +1,17 @@
 `timescale 1ns / 1ps
+//////////////////////////////////////////////////////////////////////////////////
+// EES4725 Digital Circuits and FPGA Design - Sound Display lab (Basys 3)
+// Authors : Guo Jiacheng, Ou Yang
+//
+// Controls
+//   sw[15:14] = 00 : solid OLED colour, sw[3:1] picks the colour (000 = green)
+//   sw[15:14] = 01 : mic_in MSBs drive the OLED colour, sw[2:1] picks R/G/B
+//   sw[15:14] = 1x : 16-level volume bar (OLED + LEDs + 7-seg), sw[14] = thick border
+//   sw[0]          : LED raw sample rate, 0 = 20 kHz, 1 = 10 Hz (modes 00/01)
+//   sw[4]          : thin border in mode 10
+//   sw[5]          : volume gain x2
+//   btnC hold 3 s  : reboot (re-initialises the OLED and clears the audio state)
+//////////////////////////////////////////////////////////////////////////////////
 
 module clk_div_toggle #(
     parameter integer HALF_PERIOD = 8
@@ -21,6 +34,44 @@ module clk_div_toggle #(
     end
 endmodule
 
+// Power-on reset pulse, plus a reboot pulse after the button is held for HOLD_CYCLES.
+module reset_ctrl #(
+    parameter integer HOLD_CYCLES  = 300_000_000,   // 3 s at 100 MHz
+    parameter integer PULSE_CYCLES = 100            // 1 us, covers several 6.25 MHz edges
+) (
+    input      clk,
+    input      btn,
+    output reg rst = 1'b1
+);
+    reg [1:0]  btn_s     = 2'b00;
+    reg [28:0] hold_cnt  = 29'd0;
+    reg        fired     = 1'b0;
+    reg [23:0] pulse_cnt = 24'd0;
+
+    wire hold_hit = btn_s[1] && !fired && (hold_cnt == HOLD_CYCLES - 1);
+
+    always @ (posedge clk) begin
+        btn_s <= {btn_s[0], btn};
+
+        if (!btn_s[1]) begin
+            hold_cnt <= 29'd0;
+            fired    <= 1'b0;
+        end else if (hold_hit) begin
+            fired    <= 1'b1;
+        end else if (!fired) begin
+            hold_cnt <= hold_cnt + 29'd1;
+        end
+
+        if (hold_hit) begin
+            rst       <= 1'b1;
+            pulse_cnt <= 24'd0;
+        end else if (rst) begin
+            if (pulse_cnt >= PULSE_CYCLES - 1) rst <= 1'b0;
+            else                               pulse_cnt <= pulse_cnt + 24'd1;
+        end
+    end
+endmodule
+
 module seg7_hex (
     input      [3:0] val,
     output reg [6:0] seg
@@ -37,13 +88,16 @@ module seg7_hex (
             4'd7:    seg = 7'b1111000;
             4'd8:    seg = 7'b0000000;
             4'd9:    seg = 7'b0010000;
-            default: seg = 7'b1111111;
+            default: seg = 7'b1111111;   // 10..15 = blank
         endcase
     end
 endmodule
 
-module Top_Student (
+module Top_Student #(
+    parameter integer RESET_HOLD_CYCLES = 300_000_000
+) (
     input             clk,
+    input             btnC,
     input             J_MIC3_Pin3,
     output            J_MIC3_Pin1,
     output            J_MIC3_Pin4,
@@ -60,6 +114,7 @@ module Top_Student (
     output            dp,
     output reg [3:0]  an  = 4'b1111
 );
+    // ------------------------------------------------------------------ clocks / reset
     wire clk20k;
     wire rise_20k;
     wire clk6p25m;
@@ -77,6 +132,14 @@ module Top_Student (
         .rise_en (rise_6p25m)
     );
 
+    wire rst;
+    reset_ctrl #(.HOLD_CYCLES(RESET_HOLD_CYCLES)) u_rst (
+        .clk (clk),
+        .btn (btnC),
+        .rst (rst)
+    );
+
+    // ------------------------------------------------------------------ peripherals
     wire [11:0] mic_in;
 
     Audio_Capture u_mic (
@@ -97,7 +160,7 @@ module Top_Student (
 
     Oled_Display u_oled (
         .clk            (clk6p25m),
-        .reset          (1'b0),
+        .reset          (rst),
         .frame_begin    (frame_begin),
         .sending_pixels (sending_pixels),
         .sample_pixel   (sample_pixel),
@@ -120,6 +183,7 @@ module Top_Student (
         sw_s1 <= sw_s0;
     end
 
+    // ------------------------------------------------------------------ audio: DC removal + 100 ms peak
     reg        samp_d0   = 1'b0;
     reg        samp_d1   = 1'b0;
     reg [11:0] mic_sync  = 12'h800;
@@ -130,6 +194,8 @@ module Top_Student (
     reg [10:0] win_cnt   = 11'd0;
     reg [11:0] peak_cur  = 12'd0;
     reg [11:0] peak_hold = 12'd0;
+    reg        win_end   = 1'b0;
+    reg        primed    = 1'b0;   // first window after reset holds the DC-settling transient
     reg [4:0]  vol_level = 5'd0;
 
     wire [11:0] dc_est   = dc_acc[19:8];
@@ -137,54 +203,80 @@ module Top_Student (
     wire [11:0] abs_amp  = diff_s[12] ? (~diff_s[11:0] + 12'd1) : diff_s[11:0];
     wire [12:0] scaled_amp = sw_s1[5] ? {peak_hold, 1'b0} : {1'b0, peak_hold};
 
+    // mic_in is written on the rising edge of clk20k inside Audio_Capture;
+    // it is read two 100 MHz cycles later, when it is stable.
     always @ (posedge clk) begin
         samp_d0 <= rise_20k;
         samp_d1 <= samp_d0;
+        win_end <= 1'b0;
 
-        if (samp_d1) begin
-            mic_sync <= mic_in;
-            dc_acc   <= dc_acc + {{8{diff_s[12]}}, diff_s[11:0]};
+        if (rst) begin
+            mic_sync  <= 12'h800;
+            mic_10hz  <= 12'h800;
+            cnt_10hz  <= 24'd0;
+            dc_acc    <= 20'h80000;
+            win_cnt   <= 11'd0;
+            peak_cur  <= 12'd0;
+            peak_hold <= 12'd0;
+            primed    <= 1'b0;
+        end else begin
+            if (samp_d1) begin
+                mic_sync <= mic_in;
+                dc_acc   <= dc_acc + {{8{diff_s[12]}}, diff_s[11:0]};
 
-            if (win_cnt == 11'd1999) begin
-                win_cnt   <= 11'd0;
-                peak_hold <= (abs_amp > peak_cur) ? abs_amp : peak_cur;
-                peak_cur  <= 12'd0;
-            end else begin
-                win_cnt <= win_cnt + 11'd1;
-                if (abs_amp > peak_cur) begin
-                    peak_cur <= abs_amp;
+                if (win_cnt == 11'd1999) begin
+                    win_cnt   <= 11'd0;
+                    win_end   <= 1'b1;
+                    peak_hold <= !primed ? 12'd0 : (abs_amp > peak_cur) ? abs_amp : peak_cur;
+                    peak_cur  <= 12'd0;
+                    primed    <= 1'b1;
+                end else begin
+                    win_cnt <= win_cnt + 11'd1;
+                    if (abs_amp > peak_cur) begin
+                        peak_cur <= abs_amp;
+                    end
                 end
             end
-        end
 
-        if (cnt_10hz >= 24'd9_999_999) begin
-            cnt_10hz <= 24'd0;
-            mic_10hz <= mic_sync;
-        end else begin
-            cnt_10hz <= cnt_10hz + 24'd1;
+            if (cnt_10hz >= 24'd9_999_999) begin
+                cnt_10hz <= 24'd0;
+                mic_10hz <= mic_sync;
+            end else begin
+                cnt_10hz <= cnt_10hz + 24'd1;
+            end
         end
     end
 
+    reg [4:0] lvl_now;
+    always @ (*) begin
+        if (scaled_amp < 13'd40)        lvl_now = 5'd0;
+        else if (scaled_amp < 13'd100)  lvl_now = 5'd1;
+        else if (scaled_amp < 13'd170)  lvl_now = 5'd2;
+        else if (scaled_amp < 13'd250)  lvl_now = 5'd3;
+        else if (scaled_amp < 13'd340)  lvl_now = 5'd4;
+        else if (scaled_amp < 13'd440)  lvl_now = 5'd5;
+        else if (scaled_amp < 13'd550)  lvl_now = 5'd6;
+        else if (scaled_amp < 13'd670)  lvl_now = 5'd7;
+        else if (scaled_amp < 13'd800)  lvl_now = 5'd8;
+        else if (scaled_amp < 13'd940)  lvl_now = 5'd9;
+        else if (scaled_amp < 13'd1090) lvl_now = 5'd10;
+        else if (scaled_amp < 13'd1250) lvl_now = 5'd11;
+        else if (scaled_amp < 13'd1420) lvl_now = 5'd12;
+        else if (scaled_amp < 13'd1600) lvl_now = 5'd13;
+        else if (scaled_amp < 13'd1790) lvl_now = 5'd14;
+        else if (scaled_amp < 13'd1960) lvl_now = 5'd15;
+        else                            lvl_now = 5'd16;
+    end
+
+    // Rise at once, fall one level per 100 ms window.
     always @ (posedge clk) begin
-        if (scaled_amp < 13'd40)       vol_level <= 5'd0;
-        else if (scaled_amp < 13'd100) vol_level <= 5'd1;
-        else if (scaled_amp < 13'd170) vol_level <= 5'd2;
-        else if (scaled_amp < 13'd250) vol_level <= 5'd3;
-        else if (scaled_amp < 13'd340) vol_level <= 5'd4;
-        else if (scaled_amp < 13'd440) vol_level <= 5'd5;
-        else if (scaled_amp < 13'd550) vol_level <= 5'd6;
-        else if (scaled_amp < 13'd670) vol_level <= 5'd7;
-        else if (scaled_amp < 13'd800) vol_level <= 5'd8;
-        else if (scaled_amp < 13'd940) vol_level <= 5'd9;
-        else if (scaled_amp < 13'd1090) vol_level <= 5'd10;
-        else if (scaled_amp < 13'd1250) vol_level <= 5'd11;
-        else if (scaled_amp < 13'd1420) vol_level <= 5'd12;
-        else if (scaled_amp < 13'd1600) vol_level <= 5'd13;
-        else if (scaled_amp < 13'd1790) vol_level <= 5'd14;
-        else if (scaled_amp < 13'd1960) vol_level <= 5'd15;
-        else                            vol_level <= 5'd16;
+        if (rst)
+            vol_level <= 5'd0;
+        else if (win_end)
+            vol_level <= (lvl_now >= vol_level) ? lvl_now : vol_level - 5'd1;
     end
 
+    // ------------------------------------------------------------------ LEDs
     wire [15:0] therm_led = (vol_level == 5'd16) ? 16'hFFFF : ((16'd1 << vol_level) - 16'd1);
     wire [11:0] raw_led   = sw_s1[0] ? mic_10hz : mic_sync;
 
@@ -196,6 +288,8 @@ module Top_Student (
         endcase
     end
 
+    // ------------------------------------------------------------------ OLED pixel pipeline
+    // pixel_index -> (x, y) without a divider: y = (idx >> 5) / 3 via * 683 >> 11, x = idx - 96 * y.
     reg [12:0] pidx_r = 13'd0;
     always @ (posedge clk) begin
         pidx_r <= pixel_index;
@@ -215,6 +309,7 @@ module Top_Student (
         py_r <= py;
     end
 
+    // 16 bars, 2 px tall with a 1 px gap, x = 40..55, y = 8..54; bar 0 at the bottom.
     wire [5:0]  dy_bar   = py_r - 6'd8;
     wire [16:0] dy_m     = dy_bar * 11'd683;
     wire [3:0]  bar_top  = dy_m[14:11];
@@ -229,20 +324,20 @@ module Top_Student (
 
     wire [1:0]  b_width  = (sw_s1[15:14] == 2'b11) ? 2'd3 : (sw_s1[4] ? 2'd1 : 2'd0);
     wire        in_bord  = (b_width != 2'd0) && (
-                           (px_r < b_width) || (px_r >= (7'd96 - b_width)) ||
-                           (py_r < b_width) || (py_r >= (6'd64 - b_width)));
+                           (px_r < {5'd0, b_width}) || (px_r >= (7'd96 - {5'd0, b_width})) ||
+                           ({1'b0, py_r} < {5'd0, b_width}) || ({1'b0, py_r} >= (7'd64 - {5'd0, b_width})));
 
     reg [15:0] solid_col;
     always @ (*) begin
         case (sw_s1[3:1])
-            3'b000:  solid_col = 16'h07E0;
-            3'b001:  solid_col = 16'hF800;
-            3'b010:  solid_col = 16'h001F;
-            3'b011:  solid_col = 16'hFFE0;
-            3'b100:  solid_col = 16'h07FF;
-            3'b101:  solid_col = 16'hF81F;
-            3'b110:  solid_col = 16'hFFFF;
-            default: solid_col = 16'h0000;
+            3'b000:  solid_col = 16'h07E0;   // green
+            3'b001:  solid_col = 16'hF800;   // red
+            3'b010:  solid_col = 16'h001F;   // blue
+            3'b011:  solid_col = 16'hFFE0;   // yellow
+            3'b100:  solid_col = 16'h07FF;   // cyan
+            3'b101:  solid_col = 16'hF81F;   // magenta
+            3'b110:  solid_col = 16'hFFFF;   // white
+            default: solid_col = 16'hFD20;   // orange
         endcase
     end
 
@@ -272,6 +367,7 @@ module Top_Student (
         endcase
     end
 
+    // ------------------------------------------------------------------ 7-segment: volume level 0..16
     reg [15:0] seg_cnt = 16'd0;
     reg        seg_sel = 1'b0;
     always @ (posedge clk) begin
@@ -281,7 +377,7 @@ module Top_Student (
         end
     end
 
-    wire [3:0] d_tens = (vol_level >= 5'd10) ? 4'd1 : 4'd0;
+    wire [3:0] d_tens = (vol_level >= 5'd10) ? 4'd1 : 4'hF;   // blank leading zero
     wire [3:0] d_ones = (vol_level >= 5'd10) ? (vol_level - 5'd10) : vol_level[3:0];
     wire [6:0] s_tens;
     wire [6:0] s_ones;

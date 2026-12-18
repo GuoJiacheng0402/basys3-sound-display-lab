@@ -1,0 +1,2 @@
+# Course-provided drivers ship with CRLF line endings; keep them byte-for-byte.
+src/drivers/*.v -text

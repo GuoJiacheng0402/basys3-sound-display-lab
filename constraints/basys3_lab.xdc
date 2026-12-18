@@ -1,6 +1,16 @@
 set_property -dict { PACKAGE_PIN W5   IOSTANDARD LVCMOS33 } [get_ports clk]
 create_clock -add -name sys_clk_pin -period 10.00 -waveform {0 5} [get_ports clk]
 
+# Clocks made by dividing clk in fabric. Declaring them lets Vivado time the paths
+# between them and the 100 MHz domain instead of leaving those flip-flops unclocked.
+create_generated_clock -name clk6p25m -source [get_pins u_clk6p25m/clk_out_reg/C] -divide_by 16   [get_pins u_clk6p25m/clk_out_reg/Q]
+create_generated_clock -name clk20k   -source [get_pins u_clk20k/clk_out_reg/C]   -divide_by 5000 [get_pins u_clk20k/clk_out_reg/Q]
+create_generated_clock -name mic_sclk -source [get_pins u_mic/sclk_reg/C]         -divide_by 100  [get_pins u_mic/sclk_reg/Q]
+# mic_in (clk20k domain) is read three 100 MHz cycles after it changes.
+set_max_delay -datapath_only -from [get_clocks clk20k] -to [get_clocks sys_clk_pin] 20.000
+
+set_property -dict { PACKAGE_PIN U18  IOSTANDARD LVCMOS33 } [get_ports btnC]
+
 set_property -dict { PACKAGE_PIN J1   IOSTANDARD LVCMOS33 } [get_ports J_MIC3_Pin1]
 set_property -dict { PACKAGE_PIN J2   IOSTANDARD LVCMOS33 } [get_ports J_MIC3_Pin3]
 set_property -dict { PACKAGE_PIN G2   IOSTANDARD LVCMOS33 } [get_ports J_MIC3_Pin4]
