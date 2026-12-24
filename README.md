@@ -156,9 +156,11 @@ scripts/                    # build.tcl, sim.sh, render_frames.py
 docs/img/                   # rendered OLED frames
 ```
 
-## Authors
+## Author
 
-Built by Guo Jiacheng and Ou Yang for EES4725 Digital Circuits and FPGA Design (December 2026) at the National University of Singapore (Suzhou) Research Institute (NUSRI), taught by Dr. Chua Dingjuan.
+Built by Guo Jiacheng for EES4725 Digital Circuits and FPGA Design (December 2026) at the National University of Singapore (Suzhou) Research Institute (NUSRI), taught by Dr. Chua Dingjuan.
+
+Course group member: Ou Yang
 
 GitHub: Guo Jiacheng → [@GuoJiacheng0402](https://github.com/GuoJiacheng0402)
 

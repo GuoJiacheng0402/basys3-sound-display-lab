@@ -1,7 +1,7 @@
 `timescale 1ns / 1ps
 //////////////////////////////////////////////////////////////////////////////////
 // EES4725 Digital Circuits and FPGA Design - Sound Display lab (Basys 3)
-// Authors : Guo Jiacheng, Ou Yang
+// Author  : Guo Jiacheng
 //
 // Controls
 //   sw[15:14] = 00 : solid OLED colour, sw[3:1] picks the colour (000 = green)
